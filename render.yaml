@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: tokenguard-x402
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips='*'
+    envVars:
+      - key: MOCK_PAYMENT
+        value: "false"
+      - key: X402_NETWORK
+        value: "base-sepolia"
+      - key: PRICE_USDC
+        value: "0.02"
+      - key: PRICE_ATOMIC_USDC
+        value: "20000"
+      - key: USDC_CONTRACT_ADDRESS
+        value: "0x036CbD53842c5426634e7929541eC2318f3dCF7e"
+      - key: X402_FACILITATOR_URL
+        value: "https://x402.org/facilitator"
+      - key: PAY_TO_ADDRESS
+        sync: false
