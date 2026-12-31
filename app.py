@@ -29,7 +29,7 @@ load_dotenv()
 
 app = FastAPI(
     title="TokenGuard x402",
-    version="5.0.0",
+    version="6.0.0",
     description=(
         "Premium crypto token risk and trading-safety intelligence API for AI agents. "
         "Combines contract security (GoPlus EVM / RugCheck Solana), holder concentration, "
@@ -55,10 +55,11 @@ NETWORK_NAME, NETWORK_CAIP2, DEFAULT_USDC_ASSET, USDC_DOMAIN_NAME = NETWORK_MAP.
 )
 
 # Single deep report: $0.03 USDC | Batch up to 10 tokens: $0.08 USDC ($0.008/token)
-PRICE_USDC = os.getenv("PRICE_USDC", "0.03").strip()
-PRICE_ATOMIC_USDC = os.getenv("PRICE_ATOMIC_USDC", "30000").strip()
-BATCH_PRICE_USDC = os.getenv("BATCH_PRICE_USDC", "0.08").strip()
-BATCH_PRICE_ATOMIC_USDC = os.getenv("BATCH_PRICE_ATOMIC_USDC", "80000").strip()
+PRICE_USDC = os.getenv("PRICE_USDC", "0.01").strip()
+PRICE_ATOMIC_USDC = os.getenv("PRICE_ATOMIC_USDC", "10000").strip()
+BATCH_PRICE_USDC = os.getenv("BATCH_PRICE_USDC", "0.03").strip()
+BATCH_PRICE_ATOMIC_USDC = os.getenv("BATCH_PRICE_ATOMIC_USDC", "30000").strip()
+FREE_MCP_PER_HOUR = int(os.getenv("FREE_MCP_PER_HOUR", "5"))
 MAX_BATCH_SIZE = 10
 
 USDC_ASSET = os.getenv("USDC_CONTRACT_ADDRESS", DEFAULT_USDC_ASSET).strip()
@@ -939,7 +940,7 @@ async def home() -> str:
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>TokenGuard x402 v5 — Premium Trading Safety API</title>
+<title>TokenGuard x402 v6 — Premium Trading Safety API</title>
 <style>
   body {{ font-family: system-ui, -apple-system, sans-serif; background:#0b1120; color:#e2e8f0; margin:0; padding:32px 16px; }}
   .wrap {{ max-width:780px; margin:0 auto; }}
@@ -959,7 +960,7 @@ async def home() -> str:
 </head>
 <body>
 <div class="wrap">
-  <h1>TokenGuard x402 v5</h1>
+  <h1>TokenGuard x402 v6</h1>
   <div class="badge">{mode_badge} &middot; {PRICE_USDC} USDC single &middot; {BATCH_PRICE_USDC} USDC batch (up to 10)</div>
   <div class="card">
     <div class="row">
@@ -977,6 +978,7 @@ async def home() -> str:
     <ul class="muted">
       <li><code>GET /api/token-risk</code> — Contract risk, holder concentration, Copycat Detector, Safe Trade-Size &amp; exit-liquidity ({PRICE_USDC} USDC)</li>
       <li><code>POST/GET /api/batch-risk</code> — Parallel screening up to 10 EVM/Solana tokens ({BATCH_PRICE_USDC} USDC)</li>
+      <li><code>POST /mcp</code> — MCP Server (freemium tool + x402 paid deep/batch tools)</li>
       <li>Discovery: <a href="/.well-known/x402.json">/.well-known/x402.json</a> &middot; <a href="/health">/health</a></li>
     </ul>
   </div>
@@ -1016,7 +1018,9 @@ async function checkToken() {{
 async def health_check() -> dict[str, Any]:
     return {
         "status": "ok",
-        "version": "5.0.0",
+        "version": "6.0.0",
+        "mcp_endpoint": "/mcp",
+        "mcp_tools": ["check_token_risk_free", "check_token_risk_deep", "batch_check_tokens"],
         "x402_version": 2,
         "network": NETWORK_NAME,
         "network_caip2": NETWORK_CAIP2,
@@ -1032,6 +1036,7 @@ async def health_check() -> dict[str, Any]:
             "copycat_detector",
             "safe_trade_sizing",
             "batch_10_parallel",
+            "mcp_freemium_and_x402",
         ],
         "supported_chains": SUPPORTED_CHAINS,
         "facilitator_url": FACILITATOR_URL,
@@ -1048,8 +1053,11 @@ async def well_known_x402(request: Request) -> JSONResponse:
     manifest = {
         "x402Version": 2,
         "service": "TokenGuard x402",
-        "version": "5.0.0",
+        "version": "6.0.0",
+        "mcp_endpoint": "/mcp",
+        "mcp_tools": ["check_token_risk_free", "check_token_risk_deep", "batch_check_tokens"],
         "description": SINGLE_DESCRIPTION,
+        "mcp_endpoint": get_clean_resource_url(request, "/mcp"),
         "resources": [
             {
                 "url": single_url,
@@ -1232,3 +1240,307 @@ async def get_batch_risk(
         else:
             items.append(("base", part))
     return await _run_batch(request, items)
+
+
+# --- MCP Server (Freemium + x402 Paid Tools on /mcp) ---
+_free_mcp_log: dict[str, list[float]] = defaultdict(list)
+
+
+def check_free_mcp_quota(client_ip: str) -> tuple[bool, int]:
+    now = time.time()
+    window_start = now - 3600.0
+    hits = [t for t in _free_mcp_log[client_ip] if t > window_start]
+    if len(hits) >= FREE_MCP_PER_HOUR:
+        _free_mcp_log[client_ip] = hits
+        return False, 0
+    hits.append(now)
+    _free_mcp_log[client_ip] = hits
+    return True, FREE_MCP_PER_HOUR - len(hits)
+
+
+def get_mcp_tools_manifest() -> list[dict[str, Any]]:
+    return [
+        {
+            "name": "check_token_risk_free",
+            "description": (
+                f"FREE quick token risk preview (up to {FREE_MCP_PER_HOUR} calls/hour per IP). "
+                "Returns risk_level, agent_action_hint, top 3 risk flags, basic liquidity_usd, and "
+                "whether a larger same-symbol copycat token exists. For full holder concentration, "
+                "exit-liquidity traps, Safe Trade-Size Calculator, and dominant copycat address, "
+                f"use check_token_risk_deep ({PRICE_USDC} USDC via x402)."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "chain": {"type": "string", "enum": SUPPORTED_CHAINS, "default": "base"},
+                    "address": {"type": "string", "description": "EVM contract (0x...) or Solana SPL mint."},
+                },
+                "required": ["address"],
+            },
+        },
+        {
+            "name": "check_token_risk_deep",
+            "description": (
+                f"PAID ({PRICE_USDC} USDC via x402 on Base Mainnet) deep trading-safety check. "
+                "Returns full contract metrics, top-10 holder concentration, exit-liquidity/FDV checks, "
+                "Copycat Detector with dominant token address, Safe Trade-Size Calculator (1%/2% impact "
+                "+ round-trip tax), and agent_action_hint. Pass x402 signature in HTTP header "
+                "PAYMENT-SIGNATURE or params._meta.payment_signature."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "chain": {"type": "string", "enum": SUPPORTED_CHAINS, "default": "base"},
+                    "address": {"type": "string", "description": "EVM contract (0x...) or Solana SPL mint."},
+                },
+                "required": ["address"],
+            },
+        },
+        {
+            "name": "batch_check_tokens",
+            "description": (
+                f"PAID ({BATCH_PRICE_USDC} USDC via x402 on Base Mainnet) parallel screening for up to "
+                f"{MAX_BATCH_SIZE} tokens (mixed EVM & Solana). Returns per-token deep reports plus "
+                "batch_summary with copycat_count and passed_filter_addresses."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tokens": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": MAX_BATCH_SIZE,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "chain": {"type": "string", "enum": SUPPORTED_CHAINS},
+                                "address": {"type": "string"},
+                            },
+                            "required": ["chain", "address"],
+                        },
+                    }
+                },
+                "required": ["tokens"],
+            },
+        },
+    ]
+
+
+def build_free_preview(full_report: dict[str, Any], remaining_quota: int, single_url: str, batch_url: str) -> dict[str, Any]:
+    flags = full_report.get("risk_flags") or []
+    copycat = full_report.get("copycat_check") or {}
+    market = full_report.get("market") or {}
+    return {
+        "tier": "free_preview",
+        "free_quota_remaining_this_hour": remaining_quota,
+        "chain": full_report.get("chain"),
+        "token_address": full_report.get("token_address"),
+        "token_name": full_report.get("token_name"),
+        "token_symbol": full_report.get("token_symbol"),
+        "risk_level": full_report.get("risk_level"),
+        "agent_action_hint": full_report.get("agent_action_hint"),
+        "risk_flag_count": len(flags),
+        "top_risk_flags": flags[:3],
+        "is_possible_copycat": bool(copycat.get("is_possible_copycat")),
+        "liquidity_usd": market.get("liquidity_usd"),
+        "upgrade_for_full_data": {
+            "missing_in_free_tier": [
+                "trade_sizing (max buy 1%/2% impact + round-trip tax)",
+                "top_10_holder_pct & creator/owner share",
+                "exit_check (liquidity/FDV ratio, pair age, buy/sell trap flags)",
+                "larger_same_symbol_found (dominant copycat token address)",
+                "full risk descriptions & remaining flags",
+            ],
+            "deep_single_x402": {"tool": "check_token_risk_deep", "url": single_url, "price_usdc": PRICE_USDC},
+            "batch_10_x402": {"tool": "batch_check_tokens", "url": batch_url, "price_usdc": BATCH_PRICE_USDC},
+        },
+    }
+
+
+def _mcp_result(req_id: Any, payload: dict[str, Any], is_error: bool = False) -> JSONResponse:
+    return JSONResponse(
+        status_code=200,
+        content={
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
+                "isError": is_error,
+            },
+        },
+    )
+
+
+@app.get("/mcp")
+async def mcp_info(request: Request) -> JSONResponse:
+    return JSONResponse(
+        status_code=200,
+        content={
+            "name": "tokenguard-x402",
+            "version": "6.0.0",
+            "protocol": "MCP Streamable HTTP (JSON-RPC 2.0 via POST /mcp)",
+            "freemium_quota_per_hour": FREE_MCP_PER_HOUR,
+            "paid_rail": {"protocol": "x402 v2", "network": NETWORK_CAIP2, "single_usdc": PRICE_USDC, "batch_usdc": BATCH_PRICE_USDC},
+            "tools": [t["name"] for t in get_mcp_tools_manifest()],
+        },
+    )
+
+
+@app.post("/mcp")
+async def mcp_rpc(request: Request, body: dict[str, Any] = Body(default={})):
+    req_id = body.get("id")
+    method = body.get("method")
+    params = body.get("params") or {}
+
+    if method == "initialize":
+        return JSONResponse(
+            status_code=200,
+            content={
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": params.get("protocolVersion") or "2025-06-18",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "tokenguard-x402", "version": "6.0.0"},
+                },
+            },
+        )
+    if method == "ping":
+        return JSONResponse(status_code=200, content={"jsonrpc": "2.0", "id": req_id, "result": {}})
+    if method == "notifications/initialized":
+        return JSONResponse(status_code=200, content={"jsonrpc": "2.0", "id": req_id, "result": {}})
+    if method == "tools/list":
+        return JSONResponse(
+            status_code=200,
+            content={"jsonrpc": "2.0", "id": req_id, "result": {"tools": get_mcp_tools_manifest()}},
+        )
+    if method != "tools/call":
+        return JSONResponse(
+            status_code=200,
+            content={
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32601, "message": f"Method not found: {method}"},
+            },
+        )
+
+    tool_name = params.get("name")
+    args = params.get("arguments") or {}
+    meta = params.get("_meta") or {}
+    client_ip = request.client.host if request.client else "unknown"
+    single_url = get_clean_resource_url(request, "/api/token-risk")
+    batch_url = get_clean_resource_url(request, "/api/batch-risk")
+
+    if tool_name == "check_token_risk_free":
+        allowed, remaining = check_free_mcp_quota(client_ip)
+        if not allowed:
+            return _mcp_result(
+                req_id,
+                {
+                    "error": f"Free hourly quota ({FREE_MCP_PER_HOUR}/hr) reached.",
+                    "upgrade": {
+                        "deep_single_x402": {"tool": "check_token_risk_deep", "url": single_url, "price_usdc": PRICE_USDC},
+                        "batch_10_x402": {"tool": "batch_check_tokens", "url": batch_url, "price_usdc": BATCH_PRICE_USDC},
+                    },
+                },
+                is_error=True,
+            )
+        try:
+            nc, na, _ = validate_token_target(str(args.get("chain") or "base"), str(args.get("address") or ""))
+        except ValueError as exc:
+            return _mcp_result(req_id, {"error": str(exc)}, is_error=True)
+        full = await inspect_single_token(nc, na)
+        if full.get("status") == "unavailable":
+            return _mcp_result(req_id, full, is_error=True)
+        return _mcp_result(req_id, build_free_preview(full, remaining, single_url, batch_url))
+
+    # Paid MCP tools accept x402 signature via HTTP header OR params._meta.payment_signature
+    sig_v2 = meta.get("payment_signature") or meta.get("x402/payment") or request.headers.get("PAYMENT-SIGNATURE")
+    sig_v1 = request.headers.get("X-PAYMENT")
+    payment_header = sig_v2 or sig_v1
+    payment_version = 2 if sig_v2 else (1 if sig_v1 else 2)
+
+    if tool_name == "check_token_risk_deep":
+        try:
+            nc, na, _ = validate_token_target(str(args.get("chain") or "base"), str(args.get("address") or ""))
+        except ValueError as exc:
+            return _mcp_result(req_id, {"error": str(exc)}, is_error=True)
+        extensions = get_single_bazaar_extension()
+        if not payment_header and not MOCK_PAYMENT:
+            challenge = build_x402_v2_challenge(single_url, SINGLE_DESCRIPTION, PRICE_ATOMIC_USDC, extensions)
+            return _mcp_result(req_id, challenge, is_error=True)
+        ok, _vd, verify_err = await call_facilitator(
+            "verify", payment_header or "", payment_version, single_url, SINGLE_DESCRIPTION, PRICE_ATOMIC_USDC
+        )
+        if not ok:
+            challenge = build_x402_v2_challenge(
+                single_url, SINGLE_DESCRIPTION, PRICE_ATOMIC_USDC, extensions, error_msg="Payment verification failed"
+            )
+            return _mcp_result(req_id, {**challenge, "payment_response": verify_err}, is_error=True)
+        result = await inspect_single_token(nc, na)
+        if result.get("status") == "unavailable":
+            return _mcp_result(req_id, {**result, "note": "Not charged."}, is_error=True)
+        settled, _sd, settle_b64 = await call_facilitator(
+            "settle", payment_header or "", payment_version, single_url, SINGLE_DESCRIPTION, PRICE_ATOMIC_USDC
+        )
+        if not settled:
+            challenge = build_x402_v2_challenge(
+                single_url, SINGLE_DESCRIPTION, PRICE_ATOMIC_USDC, extensions, error_msg="Payment settlement failed"
+            )
+            return _mcp_result(req_id, {**challenge, "payment_response": settle_b64}, is_error=True)
+        return _mcp_result(req_id, {**result, "payment_response": settle_b64})
+
+    if tool_name == "batch_check_tokens":
+        raw_tokens = args.get("tokens")
+        if not isinstance(raw_tokens, list) or not raw_tokens or len(raw_tokens) > MAX_BATCH_SIZE:
+            return _mcp_result(req_id, {"error": f"Provide 1-{MAX_BATCH_SIZE} tokens in 'tokens' array."}, is_error=True)
+        validated: list[tuple[str, str]] = []
+        for entry in raw_tokens:
+            if not isinstance(entry, dict) or not entry.get("address"):
+                return _mcp_result(req_id, {"error": "Each item needs 'chain' and 'address'."}, is_error=True)
+            try:
+                nc, na, _ = validate_token_target(str(entry.get("chain") or "base"), str(entry["address"]))
+                validated.append((nc, na))
+            except ValueError as exc:
+                return _mcp_result(req_id, {"error": str(exc)}, is_error=True)
+        extensions = get_batch_bazaar_extension()
+        if not payment_header and not MOCK_PAYMENT:
+            challenge = build_x402_v2_challenge(batch_url, BATCH_DESCRIPTION, BATCH_PRICE_ATOMIC_USDC, extensions)
+            return _mcp_result(req_id, challenge, is_error=True)
+        ok, _vd, verify_err = await call_facilitator(
+            "verify", payment_header or "", payment_version, batch_url, BATCH_DESCRIPTION, BATCH_PRICE_ATOMIC_USDC
+        )
+        if not ok:
+            challenge = build_x402_v2_challenge(
+                batch_url, BATCH_DESCRIPTION, BATCH_PRICE_ATOMIC_USDC, extensions, error_msg="Payment verification failed"
+            )
+            return _mcp_result(req_id, {**challenge, "payment_response": verify_err}, is_error=True)
+        results = await asyncio.gather(*(inspect_single_token(c, a) for c, a in validated))
+        unavailable = sum(1 for r in results if r.get("status") == "unavailable")
+        if unavailable == len(results):
+            return _mcp_result(req_id, {"error": "Data unavailable for all tokens. Not charged."}, is_error=True)
+        settled, _sd, settle_b64 = await call_facilitator(
+            "settle", payment_header or "", payment_version, batch_url, BATCH_DESCRIPTION, BATCH_PRICE_ATOMIC_USDC
+        )
+        if not settled:
+            challenge = build_x402_v2_challenge(
+                batch_url, BATCH_DESCRIPTION, BATCH_PRICE_ATOMIC_USDC, extensions, error_msg="Payment settlement failed"
+            )
+            return _mcp_result(req_id, {**challenge, "payment_response": settle_b64}, is_error=True)
+        batch_payload = {
+            "batch_summary": {
+                "total_checked": len(results),
+                "low_risk_count": sum(1 for r in results if r.get("risk_level") == "LOW_RISK"),
+                "caution_count": sum(1 for r in results if r.get("risk_level") == "CAUTION"),
+                "high_risk_count": sum(1 for r in results if r.get("risk_level") == "HIGH_RISK"),
+                "copycat_count": sum(1 for r in results if (r.get("copycat_check") or {}).get("is_possible_copycat")),
+                "unavailable_count": unavailable,
+                "passed_filter_addresses": [r["token_address"] for r in results if r.get("risk_level") == "LOW_RISK"],
+            },
+            "results": results,
+            "payment_response": settle_b64,
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+        }
+        return _mcp_result(req_id, batch_payload)
+
+    return _mcp_result(req_id, {"error": f"Unknown tool: {tool_name}"}, is_error=True)
