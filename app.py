@@ -1371,6 +1371,19 @@ def _mcp_result(req_id: Any, payload: dict[str, Any], is_error: bool = False) ->
     )
 
 
+@app.get("/mcp/.well-known/glama.json")
+@app.get("/.well-known/glama.json")
+async def glama_ownership_verification() -> JSONResponse:
+    return JSONResponse(
+        status_code=200,
+        content={
+            "$schema": "https://glama.ai/mcp/schemas/connector.json",
+            "claim": "glama_claim_ZJt1FJwgz42xKDfc6bCR9YZaD7ma-aMW",
+        },
+        headers={"Cache-Control": "public, max-age=300"},
+    )
+
+
 @app.get("/mcp")
 async def mcp_info(request: Request) -> JSONResponse:
     return JSONResponse(
